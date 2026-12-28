@@ -1,3 +1,7 @@
 node_modules/
 .pi/
 AGENTS.md
+.commandcode/
+!extensions/embed/.pi/
+!extensions/embed/.pi/**
+!extensions/embed/AGENTS.md
