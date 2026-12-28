@@ -1723,6 +1723,14 @@ export default function (pi: ExtensionAPI) {
 // ===================================================================
 
 const VIEW_WINDOW = 24;
+const POPUP_BG = "\x1b[48;2;75;111;204m";
+const POPUP_BG_RESET = "\x1b[49m";
+
+function withPopupBackground(line: string): string {
+  // Re-apply the popup background after any reset emitted by theme.fg styling.
+  const restored = line.replace(/\x1b\[0*m/g, (seq) => `${seq}${POPUP_BG}`);
+  return `${POPUP_BG}${restored}${POPUP_BG_RESET}`;
+}
 
 function transcriptLine(line: TranscriptLine): string {
   const time = new Date(line.at).toLocaleTimeString("en-US", { hour12: false });
@@ -1805,18 +1813,27 @@ async function openSubagentView(
           }
           const controls = `[${body.length - start}/${body.length}]   up/down = scroll   left/right = switch agent   q/esc = back to main chat`;
           out.push(edge(controls, content, true));
-          return out;
+          return out.map((line) => withPopupBackground(line));
         },
         handleInput(data: string): void {
-          if (data === "\x1b[A") scroll = Math.max(0, scroll - 1);
-          else if (data === "\x1b[B") scroll += 1;
-          else if (data === "\x1b[D") {
-            current = (current - 1 + targets.length) % targets.length;
-            scroll = 0;
-          } else if (data === "\x1b[C") {
-            current = (current + 1) % targets.length;
-            scroll = 0;
-          } else if (
+          const arrow = data.match(
+            /^\x1b(?:\[[0-9;]*([ABCD])|O([ABCD]))$/,
+          );
+          if (arrow) {
+            const key = arrow[1] ?? arrow[2];
+            if (key === "A") scroll = Math.max(0, scroll - 1);
+            else if (key === "B") scroll += 1;
+            else if (key === "D") {
+              current = (current - 1 + targets.length) % targets.length;
+              scroll = 0;
+            } else if (key === "C") {
+              current = (current + 1) % targets.length;
+              scroll = 0;
+            }
+            tui.requestRender();
+            return;
+          }
+          if (
             data === "q" ||
             data === "Q" ||
             data === "\x1b" ||
