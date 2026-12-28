@@ -30,6 +30,8 @@ const MAX_PREVIOUS_BYTES = 8 * 1024;
 const MAX_RETRIES_PER_STEP = 5;
 const MAX_TRANSCRIPT_LINES = 400;
 const TRUST_FILE = path.join(".pi", "subagents-trust.json");
+const TRACE_DIR_ENV = "PI_WORRIE_TRACE_DIR";
+const PARENT_STEP_ENV = "PI_WORRIE_PARENT_STEP";
 
 // ===================================================================
 // Types
@@ -84,6 +86,7 @@ interface RunState {
   mode: "single" | "parallel" | "chain";
   status: "running" | "waiting-approval" | "done" | "failed" | "aborted";
   agent: string;
+  parentStepId?: string;
   startedAt: number;
   results: RunResult[];
   steps: StepState[];
@@ -104,6 +107,258 @@ const runs = new Map<string, RunState>();
 let runCounter = 0;
 let sessionTrusted = false;
 let currentModelId: string | undefined;
+
+// ===================================================================
+// Trace persistence + nested run discovery
+// ===================================================================
+
+let traceDir: string | null = process.env[TRACE_DIR_ENV] || null;
+let ownsTraceDir = false;
+let traceWriteCounter = 0;
+
+function ensureTraceDir(): string | null {
+  if (traceDir) return traceDir;
+  try {
+    traceDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-worrie-trace-"));
+    ownsTraceDir = true;
+    return traceDir;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeRunId(id: string): string {
+  return id.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function serializeRunSnapshot(run: RunState): Record<string, unknown> {
+  const snapshot: Record<string, unknown> = {
+    id: run.id,
+    mode: run.mode,
+    status: run.status,
+    agent: run.agent,
+    startedAt: run.startedAt,
+    results: run.results.map((r) => ({
+      agent: r.agent,
+      source: r.source,
+      task: r.task,
+      ...(r.label !== undefined ? { label: r.label } : {}),
+      exitCode: r.exitCode,
+      output: r.output,
+      ...(r.error !== undefined ? { error: r.error } : {}),
+      ...(r.step !== undefined ? { step: r.step } : {}),
+    })),
+    steps: run.steps.map((s) => ({
+      agent: s.agent,
+      ...(s.label !== undefined ? { label: s.label } : {}),
+      status: s.status,
+      ...(s.startedAt !== undefined ? { startedAt: s.startedAt } : {}),
+      ...(s.finishedAt !== undefined ? { finishedAt: s.finishedAt } : {}),
+      toolCalls: s.toolCalls,
+      transcript: s.transcript.map((l) => ({
+        at: l.at,
+        kind: l.kind,
+        text: l.text,
+      })),
+    })),
+    latestText: run.latestText,
+  };
+  if (run.parentStepId) snapshot.parentStepId = run.parentStepId;
+  if (run.currentStep !== undefined) snapshot.currentStep = run.currentStep;
+  if (run.totalSteps !== undefined) snapshot.totalSteps = run.totalSteps;
+  return snapshot;
+}
+
+function persistRun(run: RunState): void {
+  let tmp: string | undefined;
+  try {
+    const dir = ensureTraceDir();
+    if (!dir) return;
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${sanitizeRunId(run.id)}.json`);
+    tmp = `${file}.${process.pid}.${++traceWriteCounter}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(serializeRunSnapshot(run)), "utf-8");
+    fs.renameSync(tmp, file);
+  } catch {
+    if (tmp) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeTranscriptLine(raw: unknown): TranscriptLine | null {
+  if (!isRecord(raw) || typeof raw.text !== "string") return null;
+  const kind =
+    raw.kind === "text" ||
+    raw.kind === "tool" ||
+    raw.kind === "result" ||
+    raw.kind === "note"
+      ? raw.kind
+      : "note";
+  return {
+    at: typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : 0,
+    kind,
+    text: raw.text,
+  };
+}
+
+function normalizeStep(raw: unknown, fallbackAgent: string): StepState | null {
+  if (!isRecord(raw)) return null;
+  const status =
+    raw.status === "queued" ||
+    raw.status === "working" ||
+    raw.status === "waiting-approval" ||
+    raw.status === "done" ||
+    raw.status === "failed"
+      ? raw.status
+      : "queued";
+  const step: StepState = {
+    agent: typeof raw.agent === "string" ? raw.agent : fallbackAgent,
+    status,
+    toolCalls:
+      typeof raw.toolCalls === "number" && Number.isFinite(raw.toolCalls)
+        ? raw.toolCalls
+        : 0,
+    transcript: Array.isArray(raw.transcript)
+      ? raw.transcript
+          .map(normalizeTranscriptLine)
+          .filter((l): l is TranscriptLine => l !== null)
+      : [],
+  };
+  if (typeof raw.label === "string") step.label = raw.label;
+  if (typeof raw.startedAt === "number" && Number.isFinite(raw.startedAt))
+    step.startedAt = raw.startedAt;
+  if (typeof raw.finishedAt === "number" && Number.isFinite(raw.finishedAt))
+    step.finishedAt = raw.finishedAt;
+  return step;
+}
+
+function normalizeResult(raw: unknown): RunResult | null {
+  if (!isRecord(raw)) return null;
+  const result: RunResult = {
+    agent: typeof raw.agent === "string" ? raw.agent : "unknown",
+    source: typeof raw.source === "string" ? raw.source : "unknown",
+    task: typeof raw.task === "string" ? raw.task : "",
+    exitCode:
+      typeof raw.exitCode === "number" && Number.isFinite(raw.exitCode)
+        ? raw.exitCode
+        : 1,
+    output: typeof raw.output === "string" ? raw.output : "",
+  };
+  if (typeof raw.label === "string") result.label = raw.label;
+  if (typeof raw.error === "string") result.error = raw.error;
+  if (typeof raw.step === "number" && Number.isFinite(raw.step))
+    result.step = raw.step;
+  return result;
+}
+
+function parseTraceRun(raw: unknown): RunState | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.id !== "string" || !raw.id) return null;
+  const agent = typeof raw.agent === "string" ? raw.agent : "unknown";
+  const mode =
+    raw.mode === "chain" || raw.mode === "parallel" ? raw.mode : "single";
+  const status =
+    raw.status === "running" ||
+    raw.status === "waiting-approval" ||
+    raw.status === "done" ||
+    raw.status === "failed" ||
+    raw.status === "aborted"
+      ? raw.status
+      : "failed";
+  const run: RunState = {
+    id: raw.id,
+    mode,
+    status,
+    agent,
+    startedAt:
+      typeof raw.startedAt === "number" && Number.isFinite(raw.startedAt)
+        ? raw.startedAt
+        : 0,
+    results: Array.isArray(raw.results)
+      ? raw.results
+          .map(normalizeResult)
+          .filter((r): r is RunResult => r !== null)
+      : [],
+    steps: Array.isArray(raw.steps)
+      ? raw.steps
+          .map((s) => normalizeStep(s, agent))
+          .filter((s): s is StepState => s !== null)
+      : [],
+    latestText: typeof raw.latestText === "string" ? raw.latestText : "",
+    children: new Set(),
+  };
+  if (typeof raw.parentStepId === "string" && raw.parentStepId)
+    run.parentStepId = raw.parentStepId;
+  if (typeof raw.currentStep === "number" && Number.isFinite(raw.currentStep))
+    run.currentStep = raw.currentStep;
+  if (typeof raw.totalSteps === "number" && Number.isFinite(raw.totalSteps))
+    run.totalSteps = raw.totalSteps;
+  return run;
+}
+
+function readTraceRunById(id: string): RunState | undefined {
+  try {
+    if (!id) return undefined;
+    const dir = traceDir;
+    if (!dir) return undefined;
+    const file = path.join(dir, `${sanitizeRunId(id)}.json`);
+    if (!fs.existsSync(file)) return undefined;
+    const run = parseTraceRun(JSON.parse(fs.readFileSync(file, "utf-8")));
+    if (!run || run.id !== id) return undefined;
+    return run;
+  } catch {
+    return undefined;
+  }
+}
+
+function readDiskRuns(): RunState[] {
+  const dir = traceDir;
+  if (!dir) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const loaded: RunState[] = [];
+  for (const entry of entries) {
+    if (!entry.name.endsWith(".json")) continue;
+    if (entry.name.startsWith(".")) continue;
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    try {
+      const raw = JSON.parse(
+        fs.readFileSync(path.join(dir, entry.name), "utf-8"),
+      );
+      const run = parseTraceRun(raw);
+      if (run) loaded.push(run);
+    } catch {
+      // skip invalid snapshots
+    }
+  }
+  return loaded;
+}
+
+function compareRuns(a: RunState, b: RunState): number {
+  const byTime = (a.startedAt ?? 0) - (b.startedAt ?? 0);
+  if (byTime !== 0) return byTime;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function allKnownRuns(): RunState[] {
+  const byId = new Map<string, RunState>();
+  for (const run of readDiskRuns()) byId.set(run.id, run);
+  for (const run of runs.values()) byId.set(run.id, run);
+  return Array.from(byId.values()).sort(compareRuns);
+}
 
 // ===================================================================
 // Agent discovery
@@ -363,6 +618,7 @@ function attachStreamParser(
   onText: (text: string) => void,
   onMessage: (message: any) => void,
   errorRef?: { error?: string },
+  onEvent?: () => void,
 ): void {
   let buffer = "";
   const processLine = (line: string) => {
@@ -397,6 +653,11 @@ function attachStreamParser(
           }
         }
       }
+    }
+    try {
+      onEvent?.();
+    } catch {
+      // persistence must never break stream parsing
     }
   };
   proc.stdout!.on("data", (data) => {
@@ -465,11 +726,20 @@ async function runChild(
 
   try {
     const exitCode = await new Promise<number>((resolve) => {
+      const sharedTraceDir = ensureTraceDir();
+      const stepIndexRaw = run.steps.indexOf(step);
+      const parentStepId = `${run.id}:${stepIndexRaw >= 0 ? stepIndexRaw : 0}`;
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        PI_WORRIE_DEPTH: String(currentDepth() + 1),
+        [PARENT_STEP_ENV]: parentStepId,
+      };
+      if (sharedTraceDir) childEnv[TRACE_DIR_ENV] = sharedTraceDir;
       const proc = spawn(invocation.command, invocation.args, {
         cwd,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, PI_WORRIE_DEPTH: String(currentDepth() + 1) },
+        env: childEnv,
       });
       run.children.add(proc);
 
@@ -479,6 +749,7 @@ async function runChild(
         (text) => onOutput(text),
         (m) => messages.push(m),
         errorRef,
+        () => persistRun(run),
       );
       proc.stderr.on("data", (data) => {
         stderr += data.toString();
@@ -557,6 +828,7 @@ function refreshWidget(ui: any): void {
 }
 
 function finishRun(run: RunState, ui: any): void {
+  persistRun(run);
   run.resolveCompletion?.();
   refreshWidget(ui);
 }
@@ -582,6 +854,7 @@ async function executeChain(
     toolCalls: 0,
     transcript: [],
   }));
+  persistRun(run);
   let previous = "";
   let stepIndex = 0;
   let loopCount = 0;
@@ -593,6 +866,7 @@ async function executeChain(
     const agent = resolveAgent(agents, step.agent);
     run.agent = step.agent;
     run.currentStep = stepIndex + 1;
+    persistRun(run);
 
     if (!agent) {
       stepState.status = "failed";
@@ -607,6 +881,7 @@ async function executeChain(
         step: stepIndex + 1,
       });
       run.status = "failed";
+      persistRun(run);
       refreshWidget(ui);
       return;
     }
@@ -615,6 +890,7 @@ async function executeChain(
     if (step.approval && stepIndex > 0 && !run.lazyMode) {
       run.status = "waiting-approval";
       stepState.status = "waiting-approval";
+      persistRun(run);
       refreshWidget(ui);
       let choice = "Continue";
       if (ui?.hasUI && !ui.hasUI()) {
@@ -641,6 +917,7 @@ async function executeChain(
       }
       run.status = "running";
       stepState.status = "working";
+      persistRun(run);
       refreshWidget(ui);
 
       if (choice === "Lazy Mode (always-continue)") {
@@ -649,6 +926,7 @@ async function executeChain(
       } else if (choice === "Abort chain") {
         run.status = "aborted";
         stepState.status = "failed";
+        persistRun(run);
         finishRun(run, ui);
         ui?.notify("Chain aborted by user.", "info");
         return;
@@ -665,6 +943,7 @@ async function executeChain(
             output: "",
             error: `Max re-runs (${MAX_RETRIES_PER_STEP}) reached. Chain halted.`,
           });
+          persistRun(run);
           finishRun(run, ui);
           return;
         }
@@ -681,6 +960,7 @@ async function executeChain(
       stepState,
       `START ${step.agent}${step.label ? ` (${step.label})` : ""}`,
     );
+    persistRun(run);
     const task = step.task.replace(/\{previous\}/g, previous);
     refreshWidget(ui);
 
@@ -709,6 +989,7 @@ async function executeChain(
       error: result.error,
       step: stepIndex + 1,
     });
+    persistRun(run);
     previous =
       Buffer.byteLength(result.output, "utf8") > MAX_PREVIOUS_BYTES
         ? `${result.output.slice(0, MAX_PREVIOUS_BYTES)}\n\n[Previous output truncated]`
@@ -716,6 +997,7 @@ async function executeChain(
 
     if (result.exitCode !== 0) {
       run.status = "failed";
+      persistRun(run);
       ui?.notify(
         `Chain step ${stepIndex + 1} (${step.agent}) failed: ${result.error ?? "unknown error"}`,
         "error",
@@ -729,6 +1011,7 @@ async function executeChain(
   }
 
   run.status = "done";
+  persistRun(run);
   finishRun(run, ui);
 }
 
@@ -751,6 +1034,7 @@ async function executeParallel(
     toolCalls: 0,
     transcript: [],
   }));
+  persistRun(run);
   const results: RunResult[] = new Array(tasks.length);
   let nextIndex = 0;
   const workers = new Array(Math.min(MAX_CONCURRENCY, tasks.length))
@@ -764,6 +1048,7 @@ async function executeParallel(
         const agent = resolveAgent(agents, t.agent);
         run.agent = t.agent;
         run.currentStep = idx + 1;
+        persistRun(run);
         refreshWidget(ui);
         if (!agent) {
           stepState.status = "failed";
@@ -775,11 +1060,13 @@ async function executeParallel(
             output: "",
             error: `Unknown agent "${t.agent}". Available: ${agents.map((a) => a.name).join(", ") || "none"}`,
           };
+          persistRun(run);
           continue;
         }
         stepState.status = "working";
         stepState.startedAt = Date.now();
         note(stepState, `START ${t.agent}`);
+        persistRun(run);
         const r = await runChild(
           agent,
           t.task,
@@ -801,12 +1088,14 @@ async function executeParallel(
           output: r.output,
           error: r.error,
         };
+        persistRun(run);
         refreshWidget(ui);
       }
     });
   await Promise.all(workers);
   run.results = results;
   run.status = results.some((r) => r.exitCode !== 0) ? "failed" : "done";
+  persistRun(run);
   finishRun(run, ui);
 }
 
@@ -840,6 +1129,182 @@ function buildResultContent(run: RunState): string {
 }
 
 // ===================================================================
+// Subagent tree
+// ===================================================================
+
+interface ViewTarget {
+  runId: string;
+  stepIndex: number;
+  fallbackRun: RunState;
+  fallbackStep: StepState;
+  external: boolean;
+}
+
+interface SubagentTreeRow {
+  label: string;
+  target: ViewTarget;
+}
+
+function fallbackStepForRun(run: RunState): StepState {
+  return {
+    agent: run.agent,
+    status: (run.status === "aborted"
+      ? "failed"
+      : run.status) as StepState["status"],
+    toolCalls: 0,
+    transcript: [],
+  };
+}
+
+function buildSubagentTreeRows(
+  allRuns: RunState[] = allKnownRuns(),
+  memoryRuns: Map<string, RunState> = runs,
+): SubagentTreeRow[] {
+  const byId = new Map<string, RunState>();
+  for (const r of allRuns) byId.set(r.id, r);
+  const runList = Array.from(byId.values());
+
+  const validStepKeys = new Set<string>();
+  for (const run of runList) {
+    if (run.steps.length === 0) {
+      validStepKeys.add(`${run.id}:0`);
+    } else {
+      run.steps.forEach((_, i) => validStepKeys.add(`${run.id}:${i}`));
+    }
+  }
+
+  const parentByRun = new Map<string, string>();
+  for (const run of runList) {
+    const parentStepId = run.parentStepId;
+    if (!parentStepId || !validStepKeys.has(parentStepId)) continue;
+    const sep = parentStepId.lastIndexOf(":");
+    if (sep <= 0) continue;
+    const parentRunId = parentStepId.slice(0, sep);
+    if (parentRunId === run.id || !byId.has(parentRunId)) continue;
+    parentByRun.set(run.id, parentStepId);
+  }
+
+  // Break parent cycles: treat the offending run as a root.
+  for (const run of runList) {
+    let current = run.id;
+    const seen = new Set<string>([current]);
+    while (true) {
+      const parentStepId = parentByRun.get(current);
+      if (!parentStepId) break;
+      const sep = parentStepId.lastIndexOf(":");
+      const parentRunId = sep > 0 ? parentStepId.slice(0, sep) : "";
+      if (!parentRunId) break;
+      if (seen.has(parentRunId)) {
+        parentByRun.delete(run.id);
+        break;
+      }
+      seen.add(parentRunId);
+      current = parentRunId;
+    }
+  }
+
+  const roots: RunState[] = [];
+  const childrenByParentStep = new Map<string, RunState[]>();
+  for (const run of runList) {
+    const parentStepId = parentByRun.get(run.id);
+    if (parentStepId) {
+      const arr = childrenByParentStep.get(parentStepId);
+      if (arr) arr.push(run);
+      else childrenByParentStep.set(parentStepId, [run]);
+    } else {
+      roots.push(run);
+    }
+  }
+  roots.sort(compareRuns);
+  for (const children of childrenByParentStep.values())
+    children.sort(compareRuns);
+
+  const rows: SubagentTreeRow[] = [];
+  const visited = new Set<string>();
+
+  const emitRun = (
+    run: RunState,
+    depth: number,
+    ancestorFlags: boolean[],
+    isLastSibling: boolean,
+  ): void => {
+    if (visited.has(run.id)) return;
+    visited.add(run.id);
+
+    const external = !memoryRuns.has(run.id);
+    let prefix = "";
+    if (depth > 0) {
+      let indent = "  ";
+      for (const hasMore of ancestorFlags) indent += hasMore ? "│  " : "   ";
+      prefix = `${indent}${isLastSibling ? "└─ " : "├─ "}`;
+    }
+
+    const entries: { index: number; step: StepState; label: string }[] = [];
+    if (run.steps.length > 1) {
+      run.steps.forEach((step, i) => {
+        entries.push({
+          index: i,
+          step,
+          label: `${run.id}:${i + 1}  ${step.agent} | ${step.status}`,
+        });
+      });
+    } else {
+      const step = run.steps[0] ?? fallbackStepForRun(run);
+      entries.push({
+        index: 0,
+        step,
+        label: `${run.id}  ${step.agent} | ${step.status}`,
+      });
+    }
+
+    const childAncestorFlags =
+      depth === 0 ? [] : [...ancestorFlags, !isLastSibling];
+
+    for (const entry of entries) {
+      rows.push({
+        label: `${prefix}${entry.label}`,
+        target: {
+          runId: run.id,
+          stepIndex: entry.index,
+          fallbackRun: run,
+          fallbackStep: entry.step,
+          external,
+        },
+      });
+      const kids = childrenByParentStep.get(`${run.id}:${entry.index}`);
+      if (!kids || kids.length === 0) continue;
+      kids.forEach((child, childIndex) => {
+        emitRun(
+          child,
+          depth + 1,
+          childAncestorFlags,
+          childIndex === kids.length - 1,
+        );
+      });
+    }
+  };
+
+  roots.forEach((root) => emitRun(root, 0, [], true));
+  return rows;
+}
+
+function resolveViewTarget(target: ViewTarget): {
+  run: RunState;
+  step: StepState;
+} {
+  let run: RunState | undefined;
+  if (target.external) {
+    run = readTraceRunById(target.runId) ?? target.fallbackRun;
+  } else {
+    run = runs.get(target.runId) ?? target.fallbackRun;
+  }
+  if (!run) run = target.fallbackRun;
+  const step =
+    run.steps[target.stepIndex] ?? run.steps[0] ?? target.fallbackStep;
+  return { run, step };
+}
+
+// ===================================================================
 // Extension
 // ===================================================================
 
@@ -863,6 +1328,16 @@ export default function (pi: ExtensionAPI) {
       }
     }
     runs.clear();
+    if (ownsTraceDir && traceDir) {
+      const dir = traceDir;
+      traceDir = null;
+      ownsTraceDir = false;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+    }
   });
 
   pi.on("model_select", (event) => {
@@ -1001,7 +1476,7 @@ export default function (pi: ExtensionAPI) {
 
       const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
       runCounter++;
-      const id = `run-${Date.now().toString(36)}-${runCounter}`;
+      const id = `run-${Date.now().toString(36)}-${process.pid.toString(36)}-${runCounter}`;
       const run: RunState = {
         id,
         mode,
@@ -1011,6 +1486,7 @@ export default function (pi: ExtensionAPI) {
           : hasTasks
             ? "parallel"
             : requestedSingleAgent,
+        parentStepId: process.env[PARENT_STEP_ENV] || undefined,
         startedAt: Date.now(),
         results: [],
         steps: [],
@@ -1021,6 +1497,7 @@ export default function (pi: ExtensionAPI) {
         run.resolveCompletion = resolve;
       });
       runs.set(id, run);
+      persistRun(run);
       refreshWidget(ui);
 
       const start = async () => {
@@ -1041,6 +1518,7 @@ export default function (pi: ExtensionAPI) {
               output: "",
               error: `Unknown agent "${requestedAgent}". Available: ${agents.map((a) => a.name).join(", ") || "none"}`,
             });
+            persistRun(run);
             finishRun(run, ui);
             return;
           }
@@ -1055,6 +1533,7 @@ export default function (pi: ExtensionAPI) {
           ];
           const stepState = run.steps[0];
           note(stepState, `START ${agent.name}`);
+          persistRun(run);
           const r = await runChild(
             agent,
             params.task!,
@@ -1077,6 +1556,7 @@ export default function (pi: ExtensionAPI) {
             error: r.error,
           });
           run.status = r.exitCode === 0 ? "done" : "failed";
+          persistRun(run);
           finishRun(run, ui);
           if (r.exitCode !== 0) {
             ui?.notify(
@@ -1106,6 +1586,7 @@ export default function (pi: ExtensionAPI) {
             output: "",
             error: String(err),
           });
+          persistRun(run);
           finishRun(run, ui);
         });
         return {
@@ -1210,7 +1691,7 @@ export default function (pi: ExtensionAPI) {
     description: "Open a list of subagents and see subagents realtime.",
     getArgumentCompletions: (prefix: string) => {
       const text = (prefix ?? "").trim();
-      const items = Array.from(runs.values()).map((r) => ({
+      const items = allKnownRuns().map((r) => ({
         value: r.id,
         label: r.id,
         description: `${r.mode} ${r.agent} ${r.status}${r.totalSteps ? ` ${r.currentStep ?? 1}/${r.totalSteps}` : ""}`,
@@ -1219,46 +1700,20 @@ export default function (pi: ExtensionAPI) {
       return filtered.length > 0 ? filtered : null;
     },
     handler: async (_args, ctx) => {
-      if (runs.size === 0) {
+      const rows = buildSubagentTreeRows();
+      if (rows.length === 0) {
         ctx.ui.notify("No subagent runs.", "info");
         return;
       }
-      // one row per step for chains, one row per run otherwise
-      const list: string[] = [];
-      const targets: { run: RunState; step: StepState }[] = [];
-      for (const r of runs.values()) {
-        if (r.steps.length > 1) {
-          r.steps.forEach((s, i) => {
-            list.push(`${r.id}:${i + 1}  ${s.agent} | ${s.status}`);
-            targets.push({ run: r, step: s });
-          });
-        } else {
-          const s = r.steps[0] ?? {
-            agent: r.agent,
-            status: (r.status === "aborted"
-              ? "failed"
-              : r.status) as StepState["status"],
-            toolCalls: 0,
-            transcript: [],
-          };
-          list.push(`${r.id}  ${s.agent} | ${s.status}`);
-          targets.push({ run: r, step: s });
-        }
-      }
-      const choice = await ctx.ui.select("Subagents:", list);
+      const labels = rows.map((row) => row.label);
+      const choice = await ctx.ui.select("Subagents:", labels);
       if (!choice) return;
-      const line = choice.split("  ")[0];
-      const [id, stepNum] = line.includes(":") ? line.split(":") : [line, "1"];
-      const run = runs.get(id);
-      if (!run) return;
-      const target =
-        targets.find(
-          (t) => t.run.id === id && t.step === run.steps[Number(stepNum) - 1],
-        ) ?? targets.find((t) => t.run.id === id);
-      if (!target) return;
+      const selectedIndex = labels.indexOf(choice as string);
+      if (selectedIndex < 0) return;
+      const targets = rows.map((row) => row.target);
 
       // view only: read the raw log, left/right switches subagent, q back to main chat
-      await openSubagentView(ctx.ui, targets, targets.indexOf(target));
+      await openSubagentView(ctx.ui, targets, selectedIndex);
     },
   });
 }
@@ -1277,17 +1732,22 @@ function transcriptLine(line: TranscriptLine): string {
 // Full-screen live view of a subagent. Arrows scroll/switch, q closes.
 async function openSubagentView(
   ui: any,
-  targets: { run: RunState; step: StepState }[],
+  targets: ViewTarget[],
   startIndex: number,
 ): Promise<string | undefined> {
+  if (!targets || targets.length === 0) return undefined;
   if (typeof ui?.custom !== "function") {
     // headless: fall back to a notify with the latest text
-    const t = targets[startIndex] ?? targets[0];
+    const t =
+      targets[Math.max(0, Math.min(startIndex, targets.length - 1))] ??
+      targets[0];
     if (!t) return undefined;
+    const live = resolveViewTarget(t);
     const latest =
-      t.step.transcript.map((l) => l.text).join("\n") || "(no output yet)";
+      (live.step.transcript ?? []).map((l) => l.text).join("\n") ||
+      "(no output yet)";
     ui?.notify(
-      `[${t.run.id}] ${t.step.agent} ${t.step.status} | toolcalls ${t.step.toolCalls}\n${latest.slice(-1500)}`,
+      `[${live.run.id}] ${live.step.agent} ${live.step.status} | toolcalls ${live.step.toolCalls}\n${latest.slice(-1500)}`,
       "info",
     );
     return undefined;
@@ -1325,7 +1785,7 @@ async function openSubagentView(
         render(width: number): string[] {
           const w = Math.max(30, width);
           const content = w - 4;
-          const { run, step } = targets[current];
+          const { run, step } = resolveViewTarget(targets[current]);
           const stepNum = run.steps.indexOf(step) + 1;
           const stepInfo =
             run.steps.length > 1
@@ -1334,7 +1794,7 @@ async function openSubagentView(
           const position =
             targets.length > 1 ? ` | ${current + 1}/${targets.length}` : "";
           const title = `SUBAGENT: ${step.agent} | ${step.status}${stepInfo} | toolcalls ${step.toolCalls}${position}`;
-          const body = step.transcript.map((l) => transcriptLine(l));
+          const body = (step.transcript ?? []).map((l) => transcriptLine(l));
           const maxScroll = Math.max(0, body.length - VIEW_WINDOW);
           if (scroll > maxScroll) scroll = maxScroll;
           const start = Math.max(0, body.length - VIEW_WINDOW - scroll);
@@ -1343,7 +1803,7 @@ async function openSubagentView(
           for (const line of body.slice(start, start + VIEW_WINDOW)) {
             out.push(pad(line, content));
           }
-          const controls = `[${body.length - start}/${body.length}]   up/down = scroll   left/right = switch agent   q = back to main chat`;
+          const controls = `[${body.length - start}/${body.length}]   up/down = scroll   left/right = switch agent   q/esc = back to main chat`;
           out.push(edge(controls, content, true));
           return out;
         },
@@ -1356,7 +1816,14 @@ async function openSubagentView(
           } else if (data === "\x1b[C") {
             current = (current + 1) % targets.length;
             scroll = 0;
-          } else if (data === "q" || data === "Q") close();
+          } else if (
+            data === "q" ||
+            data === "Q" ||
+            data === "\x1b" ||
+            data === "\x1b[27u"
+          ) {
+            close();
+          }
         },
         invalidate(): void {
           // no cached state
