@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   CONFIG_DIR_NAME,
@@ -25,6 +26,21 @@ const MAX_RETRIES_PER_STEP = 5;
 const MAX_TRANSCRIPT_LINES = 400;
 const TRUST_FILE = path.join(".pi", "subagents-trust.json");
 
+const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const EMBED_DIR = path.join(EXT_DIR, "embed");
+const EMBED_PI = path.join(EMBED_DIR, ".pi");
+const EMBED_RULES = path.join(EMBED_PI, "rules", "instructions.md");
+
+const EMBED_OVERRIDE = `## pi-worrie Embed Override
+- Workflow root is absolute \`${EMBED_PI}\`; entry doc is absolute \`${EMBED_DIR}/AGENTS.md\`.
+- Every \`.pi/...\` path in instructions means \`${EMBED_PI}/...\`; root \`AGENTS.md\` means \`${EMBED_DIR}/AGENTS.md\`.
+- Never write workflow rules/memory/archives/workspace/logs/checkpoints into active project \`.pi/\` or project root \`AGENTS.md\`; leave ignored repo root \`.pi/\` untouched.
+- Exceptions: persona commands/coder source edits still modify active project source; \`/obsidian\` writes its configured vault backup.
+- Slash commands and dash flags are equivalent: \`/init\`, \`/setup\`, \`/context\`, \`/error\`, \`/archive\`, \`/obsidian\`, \`/update\`, \`/clean\`, and personas \`/a /p /c /d /o /s /r /t\`; \`/normal\` exits persona.
+- Delegation: workflow flags/utility tasks needing a subagent (e.g. \`-setup\` -> \`-context\`, \`-init\`, \`-error\`, \`-archive\`, \`-obsidian\`, \`-update\`, \`-clean\`, and generic non-persona tasks) delegate to the built-in \`default\` subagent (\`worrie-default\` alias); persona flags keep their dedicated \`worrie-*\` agents.
+- \`-init\`/\`/init\`: only initialize \`${EMBED_PI}/workspace.json\` identity fields (prompt name if uninitialized; slug workspace_id; project_name; template_name \`.pi\`; initialized_at PST; initialized_by \`pi-worrie\`; preserve template_version and \`// c: worrie\` trailing comment if present; if already initialized report and exit without changes).
+- \`-update\`/\`/update\`: ONLY source https://github.com/worriee/uveworkflow; shallow clone temp; failure halts with zero changes; use ONLY upstream \`.pi/\` template, ignore all other upstream templates/dirs; map upstream \`.pi/AGENTS.md\` -> \`${EMBED_DIR}/AGENTS.md\`, rest of upstream \`.pi/**\` -> \`${EMBED_PI}/**\`. Preserve embed dynamic files: \`rules/project.md\`, \`rules/behavior.md\`, \`memory/*.md\`, \`archives/*.md\`, and existing workspace identity fields (\`workspace_id\`, \`project_name\`, \`template_name\`, \`initialized_at\`, \`initialized_by\`); only update \`template_version\` when upstream is newer. Rules/skills/\`AGENTS.md\`: copy added, backup+overwrite changed, skip identical. Seed missing memory/archive files only; never overwrite existing logs. Local-only obsolete files: list and ask keep/delete, default keep, backup before delete. Backups go to \`${EMBED_DIR}/B/<old_version>/<relpath>\` (old_version from embed workspace template_version or \`unknown\`). Clean temp and report added/changed/deleted/skipped/backed-up.`;
+
 // ===================================================================
 // Types
 // ===================================================================
@@ -35,7 +51,7 @@ interface AgentConfig {
   tools: string[];
   model?: string;
   systemPrompt: string;
-  source: "user" | "project";
+  source: "builtin" | "user" | "project";
 }
 
 interface StepSpec {
@@ -103,6 +119,67 @@ let currentModelId: string | undefined;
 // Agent discovery
 // ===================================================================
 
+const BUILTIN_DEFAULT_TOOLS = [
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "bash",
+  "write",
+  "edit",
+  "subagent",
+  "subagent_wait",
+];
+
+const AGENT_ALIASES: Record<string, string> = {
+  default: "default",
+  "worrie-default": "default",
+  planner: "worrie-planner",
+  coder: "worrie-coder",
+  debugger: "worrie-debugger",
+  orchestrator: "worrie-orchestrator",
+  reviewer: "worrie-reviewer",
+  secure: "worrie-secure",
+  tester: "worrie-tester",
+};
+
+function loadEmbedRules(): string {
+  try {
+    return fs.readFileSync(EMBED_RULES, "utf-8");
+  } catch {
+    return "";
+  }
+}
+
+function builtinDefaultAgent(): AgentConfig {
+  const rules = loadEmbedRules()
+    .replace(/\s*<!-- c: worrie -->\s*$/, "")
+    .replace(/\s+$/, "");
+  const worker =
+    "You are the built-in default worker subagent for pi-worrie: the default worker for workflow flags and generic non-persona tasks. Follow the embed workspace rules below; do not edit immutable rules or skills.";
+  return {
+    name: "default",
+    description:
+      "Built-in general-purpose workflow worker for flags and non-persona tasks.",
+    tools: [...BUILTIN_DEFAULT_TOOLS],
+    systemPrompt: [worker, rules, EMBED_OVERRIDE]
+      .filter(Boolean)
+      .join("\n\n"),
+    source: "builtin",
+  };
+}
+
+function resolveAgent(
+  agents: AgentConfig[],
+  name: string,
+): AgentConfig | undefined {
+  const exact = agents.find((a) => a.name === name);
+  if (exact) return exact;
+  const target = AGENT_ALIASES[name];
+  if (!target) return undefined;
+  return agents.find((a) => a.name === target);
+}
+
 function loadAgentsFromDir(
   dir: string,
   source: "user" | "project",
@@ -118,14 +195,24 @@ function loadAgentsFromDir(
   for (const entry of entries) {
     if (!entry.name.endsWith(".md")) continue;
     if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    const filePath = path.join(dir, entry.name);
     let content: string;
     try {
-      content = fs.readFileSync(path.join(dir, entry.name), "utf-8");
+      content = fs.readFileSync(filePath, "utf-8");
     } catch {
       continue;
     }
-    const { frontmatter, body } =
-      parseFrontmatter<Record<string, string>>(content);
+    let frontmatter: Record<string, string>;
+    let body: string;
+    try {
+      const parsed = parseFrontmatter<Record<string, string>>(content);
+      frontmatter = parsed.frontmatter ?? {};
+      body = parsed.body ?? "";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[pi-worrie] Skipping agent file ${filePath}: ${message}`);
+      continue;
+    }
     if (!frontmatter.name || !frontmatter.description) continue;
     const tools = (frontmatter.tools ?? "")
       .split(",")
@@ -162,6 +249,7 @@ function discoverAgents(cwd: string): {
   const projectDir = findProjectAgentsDir(cwd);
   const userDir = path.join(getAgentDir(), "agents");
   const map = new Map<string, AgentConfig>();
+  map.set("default", builtinDefaultAgent());
   for (const a of loadAgentsFromDir(userDir, "user")) map.set(a.name, a);
   if (projectDir) {
     for (const a of loadAgentsFromDir(projectDir, "project"))
@@ -511,7 +599,7 @@ async function executeChain(
   while (stepIndex < steps.length) {
     const step = steps[stepIndex];
     const stepState = run.steps[stepIndex];
-    const agent = agents.find((a) => a.name === step.agent);
+    const agent = resolveAgent(agents, step.agent);
     run.agent = step.agent;
     run.currentStep = stepIndex + 1;
 
@@ -682,7 +770,7 @@ async function executeParallel(
         if (idx >= tasks.length) return;
         const t = tasks[idx];
         const stepState = run.steps[idx];
-        const agent = agents.find((a) => a.name === t.agent);
+        const agent = resolveAgent(agents, t.agent);
         run.agent = t.agent;
         run.currentStep = idx + 1;
         refreshWidget(ui);
@@ -799,11 +887,16 @@ export default function (pi: ExtensionAPI) {
       "Modes: single (agent + task), parallel (tasks array), chain (sequential steps, {previous} = prior step output).",
       "Set async: true to run in the background and keep working; collect results later with subagent_wait.",
       "Chain steps: set approval: true to pause with a user dialog between steps (Continue / Re-run / Abort).",
-      "Agents live in project .pi/agents or user agents dir.",
+      "Built-in agent: default (general-purpose worker for workflow flags and non-persona tasks; alias worrie-default).",
+      "Persona agents: worrie-planner, worrie-coder, worrie-debugger, worrie-orchestrator, worrie-reviewer, worrie-secure, worrie-tester, plus short aliases planner, coder, debugger, orchestrator, reviewer, secure, tester.",
+      "Project agents live in .pi/agents and user agents in the user agents dir; an agent file named default overrides the built-in.",
     ].join(" "),
     parameters: Type.Object({
       agent: Type.Optional(
-        Type.String({ description: "Agent name (single mode)" }),
+        Type.String({
+          description:
+            "Agent name or alias (single mode; defaults to default agent when task is provided)",
+        }),
       ),
       task: Type.Optional(
         Type.String({ description: "Task for the agent (single mode)" }),
@@ -850,7 +943,8 @@ export default function (pi: ExtensionAPI) {
 
       const hasChain = (params.chain?.length ?? 0) > 0;
       const hasTasks = (params.tasks?.length ?? 0) > 0;
-      const hasSingle = Boolean(params.agent && params.task);
+      const hasSingle = Boolean(params.task);
+      const requestedSingleAgent = params.agent ?? "default";
       const modeCount = Number(hasChain) + Number(hasTasks) + Number(hasSingle);
 
       if (modeCount !== 1) {
@@ -885,8 +979,10 @@ export default function (pi: ExtensionAPI) {
       if (params.tasks)
         for (const t of params.tasks) requestedNames.add(t.agent);
       if (params.agent) requestedNames.add(params.agent);
+      if (hasSingle && !params.agent)
+        requestedNames.add(requestedSingleAgent);
       const usesProjectAgents = Array.from(requestedNames).some(
-        (n) => agents.find((a) => a.name === n)?.source === "project",
+        (n) => resolveAgent(agents, n)?.source === "project",
       );
       if (usesProjectAgents && discovery.projectDir && !sessionTrusted) {
         let choice = "Cancel";
@@ -923,7 +1019,7 @@ export default function (pi: ExtensionAPI) {
           ? (params.chain![0]?.agent ?? "chain")
           : hasTasks
             ? "parallel"
-            : params.agent!,
+            : requestedSingleAgent,
         startedAt: Date.now(),
         results: [],
         steps: [],
@@ -942,16 +1038,17 @@ export default function (pi: ExtensionAPI) {
         } else if (hasTasks) {
           await executeParallel(params.tasks!, agents, cwd, ui, signal, run);
         } else {
-          const agent = agents.find((a) => a.name === params.agent);
+          const requestedAgent = params.agent ?? "default";
+          const agent = resolveAgent(agents, requestedAgent);
           if (!agent) {
             run.status = "failed";
             run.results.push({
-              agent: params.agent!,
+              agent: requestedAgent,
               source: "unknown",
               task: params.task!,
               exitCode: 1,
               output: "",
-              error: `Unknown agent "${params.agent}". Available: ${agents.map((a) => a.name).join(", ") || "none"}`,
+              error: `Unknown agent "${requestedAgent}". Available: ${agents.map((a) => a.name).join(", ") || "none"}`,
             });
             finishRun(run, ui);
             return;

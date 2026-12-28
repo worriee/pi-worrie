@@ -51,6 +51,7 @@ const EMBED_OVERRIDE = `## pi-worrie Embed Override
 - Never write workflow rules/memory/archives/workspace/logs/checkpoints into active project \`.pi/\` or project root \`AGENTS.md\`; leave ignored repo root \`.pi/\` untouched.
 - Exceptions: persona commands/coder source edits still modify active project source; \`/obsidian\` writes its configured vault backup.
 - Slash commands and dash flags are equivalent: \`/init\`, \`/setup\`, \`/context\`, \`/error\`, \`/archive\`, \`/obsidian\`, \`/update\`, \`/clean\`, and personas \`/a /p /c /d /o /s /r /t\`; \`/normal\` exits persona.
+- Delegation: workflow flags/utility tasks needing a subagent (e.g. \`-setup\` -> \`-context\`, \`-init\`, \`-error\`, \`-archive\`, \`-obsidian\`, \`-update\`, \`-clean\`, and generic non-persona tasks) delegate to the built-in \`default\` subagent (\`worrie-default\` alias); persona flags keep their dedicated \`worrie-*\` agents.
 - \`-init\`/\`/init\`: only initialize \`${EMBED_PI}/workspace.json\` identity fields (prompt name if uninitialized; slug workspace_id; project_name; template_name \`.pi\`; initialized_at PST; initialized_by \`pi-worrie\`; preserve template_version and \`// c: worrie\` trailing comment if present; if already initialized report and exit without changes).
 - \`-update\`/\`/update\`: ONLY source https://github.com/worriee/uveworkflow; shallow clone temp; failure halts with zero changes; use ONLY upstream \`.pi/\` template, ignore all other upstream templates/dirs; map upstream \`.pi/AGENTS.md\` -> \`${EMBED_DIR}/AGENTS.md\`, rest of upstream \`.pi/**\` -> \`${EMBED_PI}/**\`. Preserve embed dynamic files: \`rules/project.md\`, \`rules/behavior.md\`, \`memory/*.md\`, \`archives/*.md\`, and existing workspace identity fields (\`workspace_id\`, \`project_name\`, \`template_name\`, \`initialized_at\`, \`initialized_by\`); only update \`template_version\` when upstream is newer. Rules/skills/\`AGENTS.md\`: copy added, backup+overwrite changed, skip identical. Seed missing memory/archive files only; never overwrite existing logs. Local-only obsolete files: list and ask keep/delete, default keep, backup before delete. Backups go to \`${EMBED_DIR}/B/<old_version>/<relpath>\` (old_version from embed workspace template_version or \`unknown\`). Clean temp and report added/changed/deleted/skipped/backed-up.`;
 
@@ -329,6 +330,24 @@ function buildSubagentRules(full: string): string {
   return out.join("\n\n") + "\n\n" + EMBED_OVERRIDE;
 }
 
+function quoteDescription(frontmatter: string): string {
+  return frontmatter.replace(/\ndescription:[^\n]*/, (line) => {
+    const raw = line.slice(line.indexOf(":") + 1).trim();
+    let desc = raw;
+    if (desc.startsWith("\"") && desc.endsWith("\"")) {
+      try {
+        const parsed = JSON.parse(desc);
+        if (typeof parsed === "string") desc = parsed;
+      } catch {
+        desc = desc.slice(1, -1);
+      }
+    } else if (desc.startsWith("'") && desc.endsWith("'")) {
+      desc = desc.slice(1, -1).replace(/''/g, "'");
+    }
+    return `\ndescription: ${JSON.stringify(desc.trim())}`;
+  });
+}
+
 function buildAgentFile(
   spec: { skill: string; tools: string; memoryProtocol?: string },
   rulesText: string,
@@ -340,9 +359,11 @@ function buildAgentFile(
   if (skill.startsWith("---")) {
     const end = skill.indexOf("\n---", 3);
     if (end > 0) {
-      const head = /\nname:[^\n]*/.test(skill.slice(0, end))
-        ? skill.slice(0, end).replace(/\nname:[^\n]*/, `\nname: ${agentName}`)
-        : `${skill.slice(0, end)}\nname: ${agentName}`;
+      const rawHead = skill.slice(0, end);
+      const namedHead = /\nname:[^\n]*/.test(rawHead)
+        ? rawHead.replace(/\nname:[^\n]*/, `\nname: ${agentName}`)
+        : `${rawHead}\nname: ${agentName}`;
+      const head = quoteDescription(namedHead);
       skill =
         head +
         `\ntools: ${spec.tools}\nsystemPromptMode: replace\ninheritProjectContext: true` +
