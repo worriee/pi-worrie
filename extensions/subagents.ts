@@ -4,7 +4,6 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   CONFIG_DIR_NAME,
@@ -12,6 +11,12 @@ import {
   parseFrontmatter,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+  EMBED_RULES,
+  buildEmbedOverride,
+  isWorkspaceInitialized,
+  projectState,
+} from "./workspace.ts";
 
 // ===================================================================
 // Constants
@@ -25,21 +30,6 @@ const MAX_PREVIOUS_BYTES = 8 * 1024;
 const MAX_RETRIES_PER_STEP = 5;
 const MAX_TRANSCRIPT_LINES = 400;
 const TRUST_FILE = path.join(".pi", "subagents-trust.json");
-
-const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const EMBED_DIR = path.join(EXT_DIR, "embed");
-const EMBED_PI = path.join(EMBED_DIR, ".pi");
-const EMBED_RULES = path.join(EMBED_PI, "rules", "instructions.md");
-
-const EMBED_OVERRIDE = `## pi-worrie Embed Override
-- Workflow root is absolute \`${EMBED_PI}\`; entry doc is absolute \`${EMBED_DIR}/AGENTS.md\`.
-- Every \`.pi/...\` path in instructions means \`${EMBED_PI}/...\`; root \`AGENTS.md\` means \`${EMBED_DIR}/AGENTS.md\`.
-- Never write workflow rules/memory/archives/workspace/logs/checkpoints into active project \`.pi/\` or project root \`AGENTS.md\`; leave ignored repo root \`.pi/\` untouched.
-- Exceptions: persona commands/coder source edits still modify active project source; \`/obsidian\` writes its configured vault backup.
-- Slash commands and dash flags are equivalent: \`/init\`, \`/setup\`, \`/context\`, \`/error\`, \`/archive\`, \`/obsidian\`, \`/update\`, \`/clean\`, and personas \`/a /p /c /d /o /s /r /t\`; \`/normal\` exits persona.
-- Delegation: workflow flags/utility tasks needing a subagent (e.g. \`-setup\` -> \`-context\`, \`-init\`, \`-error\`, \`-archive\`, \`-obsidian\`, \`-update\`, \`-clean\`, and generic non-persona tasks) delegate to the built-in \`default\` subagent (\`worrie-default\` alias); persona flags keep their dedicated \`worrie-*\` agents.
-- \`-init\`/\`/init\`: only initialize \`${EMBED_PI}/workspace.json\` identity fields (prompt name if uninitialized; slug workspace_id; project_name; template_name \`.pi\`; initialized_at PST; initialized_by \`pi-worrie\`; preserve template_version and \`// c: worrie\` trailing comment if present; if already initialized report and exit without changes).
-- \`-update\`/\`/update\`: ONLY source https://github.com/worriee/uveworkflow; shallow clone temp; failure halts with zero changes; use ONLY upstream \`.pi/\` template, ignore all other upstream templates/dirs; map upstream \`.pi/AGENTS.md\` -> \`${EMBED_DIR}/AGENTS.md\`, rest of upstream \`.pi/**\` -> \`${EMBED_PI}/**\`. Preserve embed dynamic files: \`rules/project.md\`, \`rules/behavior.md\`, \`memory/*.md\`, \`archives/*.md\`, and existing workspace identity fields (\`workspace_id\`, \`project_name\`, \`template_name\`, \`initialized_at\`, \`initialized_by\`); only update \`template_version\` when upstream is newer. Rules/skills/\`AGENTS.md\`: copy added, backup+overwrite changed, skip identical. Seed missing memory/archive files only; never overwrite existing logs. Local-only obsolete files: list and ask keep/delete, default keep, backup before delete. Backups go to \`${EMBED_DIR}/B/<old_version>/<relpath>\` (old_version from embed workspace template_version or \`unknown\`). Clean temp and report added/changed/deleted/skipped/backed-up.`;
 
 // ===================================================================
 // Types
@@ -143,16 +133,14 @@ const AGENT_ALIASES: Record<string, string> = {
   tester: "worrie-tester",
 };
 
-function loadEmbedRules(): string {
-  try {
-    return fs.readFileSync(EMBED_RULES, "utf-8");
-  } catch {
-    return "";
-  }
-}
-
 function builtinDefaultAgent(): AgentConfig {
-  const rules = loadEmbedRules()
+  let rules = "";
+  try {
+    rules = fs.readFileSync(EMBED_RULES, "utf-8");
+  } catch {
+    rules = "";
+  }
+  rules = rules
     .replace(/\s*<!-- c: worrie -->\s*$/, "")
     .replace(/\s+$/, "");
   const worker =
@@ -162,9 +150,7 @@ function builtinDefaultAgent(): AgentConfig {
     description:
       "Built-in general-purpose workflow worker for flags and non-persona tasks.",
     tools: [...BUILTIN_DEFAULT_TOOLS],
-    systemPrompt: [worker, rules, EMBED_OVERRIDE]
-      .filter(Boolean)
-      .join("\n\n"),
+    systemPrompt: [worker, rules].filter(Boolean).join("\n\n"),
     source: "builtin",
   };
 }
@@ -452,8 +438,13 @@ async function runChild(
   else if (currentModelId) args.push("--model", currentModelId);
   if (agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
 
+  const state = projectState(cwd);
+  const override = buildEmbedOverride(
+    state,
+    isWorkspaceInitialized(state.workspaceFile),
+  );
   const taskPrompt = `${task}\n\nOUTPUT CONTRACT: End with a concise summary only: what was done, files changed, memory entries written (IDs). Keep the final response short. No full logs.`;
-  const systemPrompt = `${agent.systemPrompt}\n\nTask: ${taskPrompt}`;
+  const systemPrompt = `${agent.systemPrompt}\n\n${override}\n\nTask: ${taskPrompt}`;
 
   // system prompt via temp file
   const tmpDir = await fs.promises.mkdtemp(

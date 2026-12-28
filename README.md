@@ -1,4 +1,4 @@
-# pi-worrie
+## pi-worrie
 
 Normal SKILLS.md are boring. So I made pi-worrie. A better _slop_ version of my [uve](https://github.com/worriee/uve).
 
@@ -8,7 +8,7 @@ Install [here.](#installation)
 
 ---
 
-## Extensions
+# Extensions
 
 ### Pi - Updater
 
@@ -20,9 +20,41 @@ Run updates inside pi directly without needing the terminal. Updates extensions 
 
 ---
 
+### Pi - Subagents
+
+> Self-contained subagent tool. Spawns isolated child `pi` processes. My own flow of subagents but concept is inspired by [pi-subagents](https://github.com/nicobailon/pi-subagents).
+
+**Modes:**
+
+| Mode       | What it does                                                                    |
+| ---------- | ------------------------------------------------------------------------------- |
+| Single     | One agent, one task                                                             |
+| Parallel   | Several agents at once (max 8, 4 concurrent)                                    |
+| Chain      | Sequential steps, each gets `{previous}` output; optional approval per step     |
+| Background | Runs in background, widget shows progress, collect with `subagent_wait`         |
+
+**Agents:**
+
+- `default` — built-in, all tools, carries the embed rules; handles workflow flags and non-persona tasks (alias `worrie-default`).
+- Persona agents — `worrie-planner`, `worrie-coder`, `worrie-debugger`, `worrie-orchestrator`, `worrie-reviewer`, `worrie-secure`, `worrie-tester`, plus short aliases (`planner`, `coder`, `debugger`, `orchestrator`, `reviewer`, `secure`, `tester`).
+- Project agents in `.pi/agents/` and user agents in `~/.pi/agent/agents/`. Exact names win over aliases; malformed agent files are skipped with a warning.
+
+**Commands:**
+
+- **`/subagents`** — Lists running subagents. Pick one to see its latest output (maximize).
+
+**Guardrails:**
+
+- Depth cap 3 (no infinite subagent loops)
+- Trust dialog on first project-agent use: "Trust once" or "Trust always" (stored in `.pi/subagents-trust.json`)
+- Output caps: 50KB per agent, `{previous}` capped at 8KB
+- Chain approval dialogs: Continue / Re-run (max 5) / Abort
+
+---
+
 ### Pi - Persona Skills
 
-> Single-letter persona commands match uveworkflow flags. Same flow, shorter names.
+> uve flags starts with - (eg. -p for planner) here in Pi it's /p. same uve flow.
 
 **Template:** the workflow lives inside the extension at `extensions/embed/` — `.pi/` (rules, skills, memory, archives, workspace) and `AGENTS.md`. `agents.ts` injects the embedded rules into every session and manages personas and flag aliases; workflow state and logs stay inside `extensions/embed/` only.
 
@@ -54,38 +86,7 @@ Delegating personas run as global `worrie-*` agents in `~/.pi/agent/agents/`.
 - `/init` only initializes the embed workspace identity. No rules or agent files are written into your project.
 - `/update` fetches only the upstream `.pi` template from [uveworkflow](https://github.com/worriee/uveworkflow) into `extensions/embed/` (`AGENTS.md` included), preserves local state, and backs up changed files.
 - Persona status shows in `worrie-status` and persists until `/normal`.
-
----
-
-### Pi - Subagents
-
-> Self-contained subagent tool. Spawns isolated child `pi` processes. Concept inspired by [pi-subagents](https://github.com/nicobailon/pi-subagents).
-
-**Modes:**
-
-| Mode       | What it does                                                                    |
-| ---------- | ------------------------------------------------------------------------------- |
-| Single     | One agent, one task                                                             |
-| Parallel   | Several agents at once (max 8, 4 concurrent)                                    |
-| Chain      | Sequential steps, each gets `{previous}` output; optional approval per step     |
-| Background | Runs in background, widget shows progress, collect with `subagent_wait`         |
-
-**Agents:**
-
-- `default` — built-in, all tools, carries the embed rules; handles workflow flags and non-persona tasks (alias `worrie-default`).
-- Persona agents — `worrie-planner`, `worrie-coder`, `worrie-debugger`, `worrie-orchestrator`, `worrie-reviewer`, `worrie-secure`, `worrie-tester`, plus short aliases (`planner`, `coder`, `debugger`, `orchestrator`, `reviewer`, `secure`, `tester`).
-- Project agents in `.pi/agents/` and user agents in `~/.pi/agent/agents/`. Exact names win over aliases; malformed agent files are skipped with a warning.
-
-**Commands:**
-
-- **`/subagents`** — Lists running subagents. Pick one to see its latest output (maximize).
-
-**Guardrails:**
-
-- Depth cap 3 (no infinite subagent loops)
-- Trust dialog on first project-agent use: "Trust once" or "Trust always" (stored in `.pi/subagents-trust.json`)
-- Output caps: 50KB per agent, `{previous}` capped at 8KB
-- Chain approval dialogs: Continue / Re-run (max 5) / Abort
+- Per-project runtime state lives at `extensions/embed/projects/<folder-name-hash>/`; shared rules and skills stay in `extensions/embed/.pi/`.
 
 ---
 

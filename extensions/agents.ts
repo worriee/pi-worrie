@@ -5,30 +5,25 @@ import {
   mkdirSync,
   existsSync,
 } from "node:fs";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import {
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  EMBED_PI,
+  EMBED_RULES,
+  buildEmbedOverride,
+  isWorkspaceInitialized,
+  migrateLegacySharedState,
+  projectState,
+  seedProjectWorkspace,
+} from "./workspace.ts";
 
 // ===================================================================
 // Constants
 // ===================================================================
 
-function extensionDir(): string {
-  try {
-    return dirname(fileURLToPath(import.meta.url));
-  } catch {
-    return dirname(process.argv[1] ?? process.cwd());
-  }
-}
-
-const EXT_DIR = extensionDir();
-const EMBED_DIR = join(EXT_DIR, "embed");
-const EMBED_PI = join(EMBED_DIR, ".pi");
-const EMBED_RULES = join(EMBED_PI, "rules", "instructions.md");
-const EMBED_WORKSPACE = join(EMBED_PI, "workspace.json");
 const GLOBAL_AGENTS_DIR = join(getAgentDir(), "agents");
 
 const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"];
@@ -44,16 +39,6 @@ const SUBAGENT_RULES_SECTIONS = [
   "Data Retention",
   "Resolution Mandates (Test/Review/Security/Error)",
 ];
-
-const EMBED_OVERRIDE = `## pi-worrie Embed Override
-- Workflow root is absolute \`${EMBED_PI}\`; entry doc is absolute \`${EMBED_DIR}/AGENTS.md\`.
-- Every \`.pi/...\` path in instructions means \`${EMBED_PI}/...\`; root \`AGENTS.md\` means \`${EMBED_DIR}/AGENTS.md\`.
-- Never write workflow rules/memory/archives/workspace/logs/checkpoints into active project \`.pi/\` or project root \`AGENTS.md\`; leave ignored repo root \`.pi/\` untouched.
-- Exceptions: persona commands/coder source edits still modify active project source; \`/obsidian\` writes its configured vault backup.
-- Slash commands and dash flags are equivalent: \`/init\`, \`/setup\`, \`/context\`, \`/error\`, \`/archive\`, \`/obsidian\`, \`/update\`, \`/clean\`, and personas \`/a /p /c /d /o /s /r /t\`; \`/normal\` exits persona.
-- Delegation: workflow flags/utility tasks needing a subagent (e.g. \`-setup\` -> \`-context\`, \`-init\`, \`-error\`, \`-archive\`, \`-obsidian\`, \`-update\`, \`-clean\`, and generic non-persona tasks) delegate to the built-in \`default\` subagent (\`worrie-default\` alias); persona flags keep their dedicated \`worrie-*\` agents.
-- \`-init\`/\`/init\`: only initialize \`${EMBED_PI}/workspace.json\` identity fields (prompt name if uninitialized; slug workspace_id; project_name; template_name \`.pi\`; initialized_at PST; initialized_by \`pi-worrie\`; preserve template_version and \`// c: worrie\` trailing comment if present; if already initialized report and exit without changes).
-- \`-update\`/\`/update\`: ONLY source https://github.com/worriee/uveworkflow; shallow clone temp; failure halts with zero changes; use ONLY upstream \`.pi/\` template, ignore all other upstream templates/dirs; map upstream \`.pi/AGENTS.md\` -> \`${EMBED_DIR}/AGENTS.md\`, rest of upstream \`.pi/**\` -> \`${EMBED_PI}/**\`. Preserve embed dynamic files: \`rules/project.md\`, \`rules/behavior.md\`, \`memory/*.md\`, \`archives/*.md\`, and existing workspace identity fields (\`workspace_id\`, \`project_name\`, \`template_name\`, \`initialized_at\`, \`initialized_by\`); only update \`template_version\` when upstream is newer. Rules/skills/\`AGENTS.md\`: copy added, backup+overwrite changed, skip identical. Seed missing memory/archive files only; never overwrite existing logs. Local-only obsolete files: list and ask keep/delete, default keep, backup before delete. Backups go to \`${EMBED_DIR}/B/<old_version>/<relpath>\` (old_version from embed workspace template_version or \`unknown\`). Clean temp and report added/changed/deleted/skipped/backed-up.`;
 
 const RULES_START = "## WORKSPACE RULES (pi-worrie -- immutable)";
 
@@ -72,16 +57,9 @@ let savedTools: string[] | null = null;
 // Helpers
 // ===================================================================
 
-function setupDone(): boolean {
-  try {
-    const raw = readFileSync(EMBED_WORKSPACE, "utf8");
-    const ws = JSON.parse(
-      raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1),
-    );
-    return !!ws?.workspace_id && ws.workspace_id !== "uninitialized";
-  } catch {
-    return false;
-  }
+function setupDone(cwd: string): boolean {
+  const state = projectState(cwd);
+  return isWorkspaceInitialized(state.workspaceFile);
 }
 
 function loadEmbedRules(): string {
@@ -327,7 +305,7 @@ function buildSubagentRules(full: string): string {
     out.push(lines.slice(i, j).join("\n").trim());
     i = j - 1;
   }
-  return out.join("\n\n") + "\n\n" + EMBED_OVERRIDE;
+  return out.join("\n\n");
 }
 
 function quoteDescription(frontmatter: string): string {
@@ -425,8 +403,20 @@ export default function (pi: ExtensionAPI) {
     } catch {
       // ephemeral session
     }
+    const cwd = ctx?.cwd ?? process.cwd();
+    try {
+      const migrated = migrateLegacySharedState(projectState(cwd));
+      if (migrated) {
+        ctx?.ui?.notify?.(
+          `Migrated legacy workspace state to ${migrated}`,
+          "info",
+        );
+      }
+    } catch {
+      // best effort
+    }
     installGlobalAgents();
-    if (!setupDone()) {
+    if (!setupDone(cwd)) {
       ctx.ui.setStatus("worrie-status", "[SETUP] not initialized");
     } else if (activePersona) {
       const p = PERSONAS[activePersona];
@@ -452,8 +442,17 @@ export default function (pi: ExtensionAPI) {
   for (const flag of flags) {
     pi.registerCommand(flag, {
       description: `Run -${flag} workflow flag`,
-      handler: async (args: any) => {
+      handler: async (args: any, ctx: any) => {
         const trimmed = typeof args === "string" ? args.trim() : "";
+        if (flag === "init" || flag === "setup") {
+          try {
+            seedProjectWorkspace(
+              projectState(ctx?.cwd ?? process.cwd()),
+            );
+          } catch {
+            // best effort
+          }
+        }
         pi.sendUserMessage(
           `-${flag}` + (trimmed ? " " + trimmed : ""),
         );
@@ -468,7 +467,7 @@ export default function (pi: ExtensionAPI) {
         ? `${name} persona - delegates to ${p.agent} subagent`
         : `${name} persona - read-only, runs in this session`,
       handler: async (args: any, ctx: any) => {
-        if (!setupDone()) {
+        if (!setupDone(ctx?.cwd ?? process.cwd())) {
           ctx.ui.notify(
             "Run /init first to initialize the workspace.",
             "warning",
@@ -525,13 +524,17 @@ export default function (pi: ExtensionAPI) {
   });
 
   // persona prompt injection
-  pi.on("before_agent_start", async (event: any) => {
+  pi.on("before_agent_start", async (event: any, ctx: any) => {
     installGlobalAgents();
+    const cwd = ctx?.cwd ?? process.cwd();
+    const state = projectState(cwd);
+    const initialized = isWorkspaceInitialized(state.workspaceFile);
+    const override = buildEmbedOverride(state, initialized);
     const raw = loadEmbedRules();
     const rules = raw
       .replace(/\s*<!-- c: worrie -->\s*$/, "")
       .replace(/\s+$/, "");
-    const injected = rules ? rules + "\n\n" + EMBED_OVERRIDE : EMBED_OVERRIDE;
+    const injected = rules ? rules + "\n\n" + override : override;
     if (activePersona) {
       return {
         systemPrompt:
