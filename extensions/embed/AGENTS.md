@@ -1,7 +1,7 @@
 # Pi Agent Workspace Configuration
 
 ## Core Rules — MUST Read `.pi/rules/instructions.md`
-- §Step Counter & Checkpoints / §Behavior Learning (behavior.md): `step: N` every reply;every 2 steps update PM/BH;read BH session start+every pass;always write/update with dedupe.
+- §Step Counter & Checkpoints / §Behavior Learning (behavior.md): `step: N` every reply;every 2 steps update PM/BH;any persona may checkpoint-write PM/BH (main chat only;read-only rules cover project/task files only;subagents never write);read BH session start+every pass;always write/update with dedupe.
 - §System Boundaries: root only;no home/parent;token-efficient;selective reads.
 - §Subtask Delegation & Context Preservation: strict flags require subagents;direct=CRIT.
 - §Manual Sync Entry Rule (Flag-Triggered): no PM/BH/M mutation without flag or 2-step checkpoint;no git scan.

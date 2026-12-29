@@ -1723,7 +1723,7 @@ export default function (pi: ExtensionAPI) {
 // ===================================================================
 
 const VIEW_WINDOW = 24;
-const POPUP_BG = "\x1b[48;2;75;111;204m";
+const POPUP_BG = "\x1b[48;2;30;58;138m";
 const POPUP_BG_RESET = "\x1b[49m";
 
 function withPopupBackground(line: string): string {
@@ -1763,7 +1763,7 @@ async function openSubagentView(
   let scroll = 0;
   let current = Math.max(0, Math.min(startIndex, targets.length - 1));
   return ui.custom(
-    (tui: any, theme: any, _kb: any, done: () => void) => {
+    (tui: any, theme: any, keybindings: any, done: () => void) => {
       let disposed = false;
       const timer = setInterval(() => {
         if (!disposed) tui.requestRender();
@@ -1816,23 +1816,61 @@ async function openSubagentView(
           return out.map((line) => withPopupBackground(line));
         },
         handleInput(data: string): void {
-          const arrow = data.match(
-            /^\x1b(?:\[[0-9;]*([ABCD])|O([ABCD]))$/,
-          );
-          if (arrow) {
-            const key = arrow[1] ?? arrow[2];
-            if (key === "A") scroll = Math.max(0, scroll - 1);
-            else if (key === "B") scroll += 1;
-            else if (key === "D") {
+          let direction: "up" | "down" | "left" | "right" | null = null;
+
+          const matches = (action: string): boolean => {
+            try {
+              return (
+                typeof keybindings?.matches === "function" &&
+                keybindings.matches(data, action) === true
+              );
+            } catch {
+              return false;
+            }
+          };
+
+          if (matches("tui.select.up")) direction = "up";
+          else if (matches("tui.select.down")) direction = "down";
+          else if (matches("tui.editor.cursorLeft")) direction = "left";
+          else if (matches("tui.editor.cursorRight")) direction = "right";
+
+          if (!direction) {
+            // Raw CSI/SS3 arrow sequences, plus Kitty protocol arrow codes as fallback.
+            const arrow = data.match(
+              /^\x1b(?:\[[0-9;]*([ABCD])|O([ABCD]))$/,
+            );
+            if (arrow) {
+              const key = arrow[1] ?? arrow[2];
+              if (key === "A") direction = "up";
+              else if (key === "B") direction = "down";
+              else if (key === "C") direction = "right";
+              else if (key === "D") direction = "left";
+            } else {
+              const kitty = data.match(/^\x1b\[(57417|57418|57419|57420)u$/);
+              if (kitty) {
+                const code = kitty[1];
+                if (code === "57419") direction = "up";
+                else if (code === "57420") direction = "down";
+                else if (code === "57417") direction = "left";
+                else if (code === "57418") direction = "right";
+              }
+            }
+          }
+
+          if (direction) {
+            if (direction === "up") scroll = Math.max(0, scroll - 1);
+            else if (direction === "down") scroll += 1;
+            else if (direction === "left") {
               current = (current - 1 + targets.length) % targets.length;
               scroll = 0;
-            } else if (key === "C") {
+            } else if (direction === "right") {
               current = (current + 1) % targets.length;
               scroll = 0;
             }
             tui.requestRender();
             return;
           }
+
           if (
             data === "q" ||
             data === "Q" ||

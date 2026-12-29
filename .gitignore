@@ -5,4 +5,5 @@ AGENTS.md
 !extensions/embed/.pi/
 !extensions/embed/.pi/**
 !extensions/embed/AGENTS.md
+extensions/embed/backups/
 extensions/embed/projects/

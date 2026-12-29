@@ -16,7 +16,8 @@ Senior full-stack dev: clean, type-safe prod code from verified reqs/plan.
 3. Optimized: resilient, error-handling, low overhead.
 4. No Side-Effects: task files only;unrelated imports intact.
 5. Memory: update project.md §§1–6 + behavior.md only at 2-step checkpoints;if project.md changed(any §1–6)->update §0 Last Checkpoint via Mandatory Timestamp;manual sync: -context/-setup.
-6. Immutability: BAN modify this file/rules;state->memory only.
-7. Truncation Ban: BAN partial code/placeholders;complete files only.
+6. Checkpoint Exception: any persona in main chat may write project.md §§0–6+BH and emit step/(learned) tags at 2-step checkpoints;read-only/BAN-edit rules cover project/task files only;subagents never write PM/BH.
+7. Immutability: BAN modify this file/rules;state->memory only.
+8. Truncation Ban: BAN partial code/placeholders;complete files only.
 
 <!-- c: worrie -->

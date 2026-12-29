@@ -16,6 +16,7 @@
 - Every 2 steps (2,4,6…): pre-read PM §§0–6+BH;update PM §§1–4 only on change;refresh PM §§5–6 from filesystem;if PM changed(any §1–6,incl §§5–6 refresh)->update Last Checkpoint (§0) via Mandatory Timestamp;no PM change->leave §0 untouched;write/update BH
 - Plan-mode write block: skip;tag next reply `(pending)` e.g. `step: 4 (pending)`;refresh/clear first writable reply
 - `(learned)` if BH written/updated that reply, e.g. `step: 2 (learned)`;both->`step: N (pending, learned)`;never PM-only
+- Any-persona exception: main chat may write PM §§0–6 checkpoint updates+BH and emit step/(learned) tags under any persona;persona read-only/no-write rules cover project/task files only;subagents never write PM/BH;plan-mode write block unchanged
 
 ## Behavior Learning (behavior.md)
 - Beside PM (rules dir);layout: title/subtitle/sample HTML comment/bullets only;newest top (LIFO);never edit/delete title/subtitle/sample comment;read session start+every 2-step pass;apply learned preferences/patterns/slang/wording
@@ -46,7 +47,7 @@
   - -setup: -init->-context only;touch only those files if needed;nothing else
   - -archive: scan 4 eligible files;section >10->archive oldest;log [ARCHIVAL];§Archival
   - -obsidian: incremental vault backup (§OBSIDIAN SYNC);read PM §2 paths,ask choices,delegate copy
-  - -update: full update (§UPDATE FLAG);fetch ONLY https://github.com/worriee/uveworkflow;BAN other repos
+  - -update: full update (§UPDATE FLAG);fetch ONLY https://github.com/worriee/uve;BAN other repos
 - Strict Adherence: no flags=memory unchanged,EXCEPT 2-step checkpoint (PM §§1–6+BH;§0 timestamp only if PM changed)
 - Background Mutation Ban: BAN touch PM/BH/M/ in dev/patches unless flag (-context,-error,-setup,-archive,-obsidian,-update) or checkpoint (PM §§1–6+BH;§0 timestamp only if PM changed)
 - Directory Indexing: PowerShell Get-ChildItem -Recurse -Name;CMD dir /s /b;failover on fail
@@ -59,7 +60,7 @@
   - Set->use/BAN re-ask;missing->ASK 2 separate ordered prompts: 1) Vault Root=folder with .obsidian/;2) Backup Root=output path,default <vault_root>/Memory;accept/type other
   - Validate: Vault Root/.obsidian/ exists (warn+reconfirm missing);Backup Root inside Vault Root (else HALT);create absent
   - Persist §2;tell user saved+hand-editable;BAN hardcode/guess/write outside Backup Root/overwrite stored lines
-- Source: 1) root template dir default,validate api.github.com/repos/worriee/uveworkflow/contents/ (fail->static list,-update Detect);2) typed full path MUST exist dir else re-ask;BAN globs
+- Source: 1) root template dir default,validate api.github.com/repos/worriee/uve/contents/ (fail->static list,-update Detect);2) typed full path MUST exist dir else re-ask;BAN globs
 - Hub Name: 1) SELECTED WS project_name default;2) typed custom;BAN /,\,..,empty,leading .
 - Destination: default <backup_root>/<project_name>/;custom <backup_root>/<project_name>/<HubName>/
 - Collision: dest exists+different hub-frontmatter source->HALT,ask custom hub;BAN merge
@@ -73,30 +74,30 @@
 
 ## UPDATE FLAG (`-update`)
 - -update->Mandatory Template Update;bootstrap: also if described intent
-- Source: EXCLUSIVELY https://github.com/worriee/uveworkflow;BAN other repos;deviation=CRIT
+- Source: EXCLUSIVELY https://github.com/worriee/uve;BAN other repos;deviation=CRIT
 - Fetch: git clone --depth 1 temp;fail->HALT,zero changes
 - Detect: all root templates (.opencode/,.claude/,.roo/,.kilo/,.pi/,.clinerules/,.agents/,+ upstream);update ALL
 - Root entry docs: map .opencode/.kilo/.pi->root AGENTS.md,.claude->root CLAUDE.md;never copy upstream entry into template;missing->create;opencode.json/kilo.json untouched
   - Merge: detect UVE block from `# ... Agent Workspace Configuration` heading through `<!-- c: worrie -->` footer;replace block only;no block->append `---`+new doc at bottom after blank line;preserve user content;empty->overwrite;identical->skip
-  - Backup: root entry doc->`<template>/B/<old_version>/<filename>` pre-write
+  - Backup: root entry doc->`<template>/backups/<old_version>/<filename>` pre-write
   - Shared AGENTS.md (.opencode/.kilo/.pi): update root doc only for template matching initialized workspace.json;none/ambiguous->ASK
 - Manifest: per-template clone+local;classify all: added (upstream only),changed (both,different),same,obsolete (local only)
-- Backup: affected files-><template>/B/<old_version>/<rel path> pre-write/delete;template_version uninitialized-><template>/B/unknown/;BAN delete without backup
-- Rules & Skills (no logs): copy added,overwrite changed,skip same;managed scope=template-PM,BH,M/,A/,B/
+- Backup: affected files-><template>/backups/<old_version>/<rel path> pre-write/delete;template_version uninitialized-><template>/backups/unknown/;BAN delete without backup
+- Rules & Skills (no logs): copy added,overwrite changed,skip same;managed scope=template-PM,BH,M/,A/,backups/
 - Obsolete: delete legacy (system_instructions.md,core-rules.md,.clinerules,rules/.clinerules);other local-only->full list->ASK keep/delete EVERY run (default keep);BAN delete silently/remember
 - Memory (logs): NEVER overwrite blindly;covers PM,M/*.md,A/*.md
   - BH: preserve local untouched;copy upstream seed only if missing
-  - Legacy PM/CM merge: old project_memory.md+memory/codebase.md(or codebase_map.md)->project.md;start upstream skeleton;old PM §§0–4->same sections;old §5 Relevant Files->§6 Why Relevant column;codebase tree->§5;descriptions->§6;prefer codebase.md,codebase_map.md only fallback;existing project.md->merge missing logs+skip exact duplicates;unmatched->B/<old_version>/<file>.unmatched.md+ASK once;BAN silently drop
+  - Legacy PM/CM merge: old project_memory.md+memory/codebase.md(or codebase_map.md)->project.md;start upstream skeleton;old PM §§0–4->same sections;old §5 Relevant Files->§6 Why Relevant column;codebase tree->§5;descriptions->§6;prefer codebase.md,codebase_map.md only fallback;existing project.md->merge missing logs+skip exact duplicates;unmatched->backups/<old_version>/<file>.unmatched.md+ASK once;BAN silently drop
   - Normalize existing project.md: drop §5 Relevant Files(merge rows->§6 Why Relevant);tree->§5;descriptions->§6;old ### File Descriptions or §7->§6;renumber §§0–6;merge missing logs+skip exact duplicates
-  - Zero-loss check: old non-empty logs present in project.md(ignore whitespace;includes rows moved to §6);clean->delete old files+B/<old_version>/ copies old PM/CM files;unmatched/loss->keep old files+backups+unmatched report+ASK;other backups untouched
+  - Zero-loss check: old non-empty logs present in project.md(ignore whitespace;includes rows moved to §6);clean->delete old files+backups/<old_version>/ copies old PM/CM files;unmatched/loss->keep old files+backups+unmatched report+ASK;other backups untouched
   - Legacy IM removal: delete memory/implementation_memory.md+archives/implementation_archive.md after normal backup;no ASK
   - Legacy 9.0 PM: pre-compare/migrate: ## 2. Objective->## 1. Objective,## 3. Important Details->## 2. Important Details,## 4. Completed->## 3. Completed,## 6. Next Move->## 4. Next Move,## 7. Relevant Files->§6 Why Relevant;back up old;drop retired ## 1. Recent Changes (Git)+## 5. Blocked;retired≠extra local log headers
   - Header compare: #/## first,structural ### excluding entry headers (### [ERR-001]);extra local headers=logs,ignore
   - Match->untouched/zero writes
-  - Differ->backup+migrate: upstream structure;carry old body to same-header section;unmatched->B/<old_version>/<name>.unmatched.md;ASK once all mismatched: replace migration/keep current/custom backup path;BAN delete/drop entries
+  - Differ->backup+migrate: upstream structure;carry old body to same-header section;unmatched->backups/<old_version>/<name>.unmatched.md;ASK once all mismatched: replace migration/keep current/custom backup path;BAN delete/drop entries
   - Upstream adds memory file->copy;removes->ASK,default keep
 - Preserve: BAN modify PM/BH,M/*,A/*,WS identity fields
-- Flag Survival: post-overwrite check -obsidian/-update;missing->reinsert from B;flags never self-delete
+- Flag Survival: post-overwrite check -obsidian/-update;missing->reinsert from backups/;flags never self-delete
 - Version Sync: newer upstream template_version->update ONLY it;preserve other fields
 - Verify: list added/changed/deleted/skipped/backed-up/migrated per template;clean temp dir
 - Delegation: STRICT (§Subtask Delegation);subagent executes;main summary only
@@ -114,7 +115,7 @@
 ## FINDINGS GATE (`-d`, `-r`, `-t`, `-s`)
 - Flow: scan source->log findings FIRST to §1->present->STOP;resume only explicit user go;tests/typecheck/lint/coverage OK pre-go
 - After go: fix/do approved task->verify->update log SAME reply;resolved->§2;not resolved->stay §1 with status line;fail=CRIT
-- Read-only (-r,-s): BAN edits pre-go;after go apply approved fixes/remediation only
+- Read-only (-r,-s): BAN project/task edits pre-go;after go apply approved fixes/remediation only;checkpoint memory excepted
 - Scope: source only;skip node_modules/,.git/,build artifacts,.gitignored
 - Targets: -d->EM (### [ERR-XXX]),-r->RM (### [REVIEW-XXX]),-s->SM (### [SEC-XXX]),-t->TM (### [TEST-XXX]);LIFO prepend Section 1
 - Vulnerability Log: -s->## 1. Active & Unresolved Vulnerabilities in SM,LIFO
@@ -172,7 +173,7 @@
 ## System Clean (`-clean`)
 - Scan entire codebase;skip deps,VCS,build,.gitignored;read `project.md` §§5–6 as index only,verify against files
 - Find: debug traces,test artifacts,junk files (.bak,.tmp,.log,empty),dead code,unused logic/functions,duplicate code/files
-- Remove only proven dead/unused code + unreferenced duplicates after behavior+repo-wide usage check;BAN change live behavior or touch configs,deps,routing/entry,DB/API,templates,B/;used duplicates->report only
+- Remove only proven dead/unused code + unreferenced duplicates after behavior+repo-wide usage check;BAN change live behavior or touch configs,deps,routing/entry,DB/API,templates,backups/;used duplicates->report only
 - Pre-clean: list path+line+category;WAIT approval;post-clean: 1-line reason/removal;uncertain->flag REVIEW NEEDED
 
 ## Workspace Init

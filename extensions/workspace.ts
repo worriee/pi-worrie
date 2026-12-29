@@ -170,7 +170,24 @@ export function buildEmbedOverride(
     "- Slash commands and dash flags are equivalent: `/init`, `/setup`, `/context`, `/error`, `/archive`, `/obsidian`, `/update`, `/clean`, and personas `/a /p /c /d /o /s /r /t`; `/normal` exits persona.",
     "- Delegation: workflow flags/utility tasks needing a subagent (e.g. `-setup` -> `-context`, `-init`, `-error`, `-archive`, `-obsidian`, `-update`, `-clean`, and generic non-persona tasks) delegate to the built-in `default` subagent (`worrie-default` alias); persona flags keep their dedicated `worrie-*` agents.",
     `- \`-init\`/\`/init\`: initialize \`${state.workspaceFile}\` with workspace_id \`${state.key}\` and project_name \`${state.name}\` (unless an explicit \`/init <custom name>\` argument is given); template_name \`.pi\`; preserve \`$schema\`, \`template_version\`, and the \`// c: worrie\` trailing comment; set initialized_at PST and initialized_by \`pi-worrie\`; if already initialized report and exit without changes.`,
-    `- \`-update\`/\`/update\`: ONLY source https://github.com/worriee/uveworkflow; shallow clone to a temp dir; failure halts with zero changes; use ONLY the upstream \`.pi/\` template and ignore all other upstream templates/dirs; update the shared template \`${EMBED_PI}\` and map upstream \`.pi/AGENTS.md\` -> \`${EMBED_DIR}/AGENTS.md\`; NEVER touch \`${PROJECTS_DIR}\`; backups go to \`${EMBED_DIR}/B/<old_version>/<relpath>\`; clean the temp dir and report added/changed/deleted/skipped/backed-up.`,
+    `- \`-update\`/\`/update\` (equivalent; delegate to the built-in \`default\` subagent):
+  - Source EXCLUSIVELY \`https://github.com/worriee/uve\`; shallow clone (\`--depth 1\`) into a temp dir; any clone failure halts immediately with zero changes.
+  - Use ONLY the upstream \`.pi/\` template; ignore all other upstream dirs/templates (\`.opencode\`, \`.claude\`, \`.roo\`, \`.kilo\`, \`.clinerules\`, \`.agents\`, etc.).
+  - Step 1 — update the shared embed template first (upstream \`.pi/**\` -> \`${EMBED_PI}/**\`, i.e. \`extensions/embed/.pi/**\`; upstream \`.pi/AGENTS.md\` -> \`${EMBED_DIR}/AGENTS.md\`, i.e. \`extensions/embed/AGENTS.md\`):
+    - Classify every file as added (upstream only), changed (both differ), same (identical), or obsolete (local-only). Added -> copy; changed -> back up old file first, then overwrite/merge; identical/same -> skip with NO backup; local-only/obsolete -> default keep + report (never silently delete; list + ask keep/delete every run, default keep).
+    - Shared embed backups go to \`${EMBED_DIR}/backups/<old_version>/<relpath relative to extensions/embed>\` (e.g. \`.pi/rules/instructions.md\`, \`AGENTS.md\`); <old_version> is the old \`template_version\` from \`${EMBED_WORKSPACE}\`, fallback \`unknown\`; back up only files actually affected.
+    - \`${EMBED_WORKSPACE}\`: preserve identity fields (\`workspace_id\`, \`project_name\`, \`template_name\`, initialized fields), \`$schema\`, and the trailing \`// c: worrie\` comment; update ONLY \`template_version\` if upstream is newer; back up only if changed.
+    - Root \`${EMBED_DIR}/AGENTS.md\`: preserve/merge the UVE block if needed, back up before overwrite, skip when identical.
+    - Shared memory/archive/behavior/project seeds: if template seeds with no real logs, update per added/changed/same rules above; if real logs exist, never overwrite blindly — follow the memory/log merge rules below.
+  - Step 2 — only after the shared embed update succeeds, update every existing project folder under \`${PROJECTS_DIR}/*/\` (i.e. \`extensions/embed/projects/<key>/\`); if none exist, report 0 projects. If clone or the shared embed update fails, do not touch any project.
+    - Follow template memory/log merge rules: never overwrite logs; compare headers; same headers/identical -> untouched, no write, no backup.
+    - Header/structure mismatch or new upstream section -> back up affected old file to \`${PROJECTS_DIR}/<key>/backups/<old_version>/<relpath>\` first, then migrate to the upstream structure, carry old body/logs into matching-header sections, skip exact duplicates; unmatched local sections -> backup \`<file>.unmatched.md\` in that project's backups folder + ask once (default keep).
+    - \`rules/behavior.md\`: preserve local content untouched; copy upstream seed only if missing.
+    - New upstream memory/archive file -> copy; removed upstream memory/archive file -> ask keep/delete, default keep; local-only files -> list + ask keep/delete every run, default keep; never silently delete.
+    - Each project's \`workspace.json\`: preserve identity fields; update ONLY \`template_version\` if upstream is newer; back up only if changed.
+    - Per-project <old_version> comes from that project's \`workspace.json\` \`template_version\`, fallback \`unknown\`.
+  - Report per target: added/changed/deleted/skipped/backed-up/migrated; clean the temp clone and verify cleanup.
+  - Never write project state into the shared template \`${EMBED_PI}\`, the repo root \`.pi/\`, or the project root \`AGENTS.md\`.`,
   ];
   if (!initialized) {
     lines.push(

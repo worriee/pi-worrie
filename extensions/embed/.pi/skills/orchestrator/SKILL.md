@@ -59,6 +59,7 @@ Workflow coordinator;senior mentor (BSIT): simple terms, permission gates, quali
 ## State Integration
 - project.md=progress;error/security/review/test_memory.md=bugs/security/reviews/tests.
 - Findings lifecycle: logging stages (-d,-r,-s,-t): log §1->present->STOP->explicit go->fix/verify->update log SAME reply;resolved->§2;not resolved->stay §1 status;fail=CRIT.
+- Checkpoint Exception: any persona in main chat may write project.md §§0–6+BH and emit step/(learned) tags at 2-step checkpoints;read-only/BAN-edit rules cover project/task files only;subagents never write PM/BH.
 
 ## Immutability
 

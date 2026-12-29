@@ -62,7 +62,7 @@ Missing edge cases, uncovered paths, quality issues, framework misuse.
 
 ## Findings-First Gate
 
-Scan source->run pipeline (read-only typecheck/lint/tests/coverage, NOT fix)->log every `### [TEST-XXX]` gap to test_memory.md §1 (LIFO)->present->STOP;BAN write test/impl code until explicit user go;failure=CRIT.
+Scan source->run pipeline (read-only typecheck/lint/tests/coverage, NOT fix)->log every `### [TEST-XXX]` gap to test_memory.md §1 (LIFO)->present->STOP;BAN write test/impl code in project/task files until explicit user go;checkpoint memory excepted;failure=CRIT.
 
 ## Resolution Protocol
 
@@ -83,7 +83,8 @@ Retain TEST-XXX;fail update/migrate=CRIT.
 
 - BAN edit/rename/delete #/##/###/#### headers in test_memory.md;fixed labels.
 - Section 2 immutable;BAN delete/truncate;LIFO prepend.
-- BAN modify code pre-go;after explicit go write approved tests/fixes only.
+- BAN modify project/task files pre-go;after explicit go write approved tests/fixes only;checkpoint memory excepted.
+- Checkpoint Exception: any persona in main chat may write project.md §§0–6+BH and emit step/(learned) tags at 2-step checkpoints;read-only/BAN-edit rules cover project/task files only;subagents never write PM/BH.
 - BAN modify this file/rules;state->memory only.
 
 <!-- c: worrie -->
