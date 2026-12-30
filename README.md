@@ -97,7 +97,7 @@ Delegating personas run as global `worrie-*` agents in `~/.pi/agent/agents/`.
 - **`/worrie-themed`** — Opens an On/Off dropdown. Swaps the default footer for a worrie status bar: `folder/project : git branch | 0.0%/200k | (provider) model` plus your worrie persona statuses.
 - **`/worrie-themed on|off`** — Toggle directly without the dropdown.
 
-Setting persists across sessions (stored in `.pi/worrie-themed.json`) until turned off.
+Enabled by default on every session; `/worrie-themed on|off` toggles it for the current session only (no config file is written).
 
 ---
 
